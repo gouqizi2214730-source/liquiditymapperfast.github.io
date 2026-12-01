@@ -317,7 +317,7 @@ jobs:
                   MB_ICONINFORMATION = 0x40
                   MB_TOPMOST = 0x00040000
                   IDYES = 6
-                  msg = f"检测到 LiquidityMapperFast 新版本 {latest_tag}（当前版本 {APP_VERSION}）。" + chr(10) + chr(10) + "是否立即后台下载并自动安装更新？"
+                  msg = f"检测到 LiquidityMapperFast 新版本 {{latest_tag}}（当前版本 {{APP_VERSION}}）。" + chr(10) + chr(10) + "是否立即后台下载并自动安装更新？"
                   ans = ctypes.windll.user32.MessageBoxW(
                       0, msg, "LiquidityMapperFast 自动更新", MB_YESNO | MB_ICONINFORMATION | MB_TOPMOST
                   )
