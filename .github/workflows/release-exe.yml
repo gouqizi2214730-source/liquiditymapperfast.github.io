@@ -1,0 +1,463 @@
+name: Build Standalone Desktop Release
+
+on:
+  schedule:
+    - cron: '25 2 * * *' # 每天 UTC 02:25（北京时间 10:25）自动检查上游并同步发布
+  workflow_dispatch:
+    inputs:
+      force:
+        description: '即使上游没有新提交也重新打包发布'
+        type: boolean
+        default: true
+  push:
+    branches:
+      - master
+    paths:
+      - '.github/workflows/release-exe.yml'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: liquiditymapperfast-desktop-release
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    name: 检查并同步上游 Karlheinzniebuhr/LiquidityMapperFast
+    runs-on: ubuntu-latest
+    outputs:
+      changed: ${{ steps.merge.outputs.changed }}
+      upstream_sha: ${{ steps.merge.outputs.upstream_sha }}
+    steps:
+      - name: 检出当前仓库
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: 同步上游最新 master 分支并保留打包工作流
+        id: merge
+        run: |
+          set -e
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git remote add upstream https://github.com/Karlheinzniebuhr/LiquidityMapperFast.git || git remote set-url upstream https://github.com/Karlheinzniebuhr/LiquidityMapperFast.git
+          git fetch upstream master
+          UP_SHA=$(git rev-parse --short upstream/master)
+          echo "upstream_sha=$UP_SHA" >> "$GITHUB_OUTPUT"
+
+          if git merge-base --is-ancestor upstream/master HEAD; then
+            echo "上游没有新提交 ($UP_SHA)"
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          cp .github/workflows/release-exe.yml /tmp/release-exe.yml.bak
+          git reset --hard upstream/master
+          mkdir -p .github/workflows
+          cp /tmp/release-exe.yml.bak .github/workflows/release-exe.yml
+          rm -f .github/workflows/pages.yml
+          git add -A
+          if ! git diff --cached --quiet; then
+            git commit -m "chore(sync): 同步上游 Karlheinzniebuhr/LiquidityMapperFast ($UP_SHA) 并保留中文桌面打包工作流"
+          fi
+          git push --force-with-lease origin HEAD:master
+          echo "changed=true" >> "$GITHUB_OUTPUT"
+
+  build-release:
+    name: 编译并发布 Windows 中文桌面安装版
+    needs: sync
+    if: needs.sync.outputs.changed == 'true' || github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.force != 'false')
+    runs-on: windows-latest
+    steps:
+      - name: 检出同步后的最新代码
+        uses: actions/checkout@v4
+        with:
+          ref: master
+
+      - name: 计算递增版本号
+        id: ver
+        shell: pwsh
+        run: |
+          $ver = "1.0.${{ github.run_number }}"
+          $tag = "v$ver"
+          "version=$ver" >> $env:GITHUB_OUTPUT
+          "tag=$tag" >> $env:GITHUB_OUTPUT
+          Write-Host "本次构建版本: $tag"
+
+      - name: 配置 Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: 配置 Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: 构建前端与节点服务 (Frontend & Local Node Server)
+        env:
+          HLM_SOURCEMAP: 'off'
+        run: |
+          npm ci
+          npm run build:node
+          npx vite build --config vite.config.mts
+          if (Test-Path "vite.plus.config.mts") {
+            npx vite build --config vite.plus.config.mts
+          }
+        shell: pwsh
+
+      - name: 注入默认中文语言、去外链跳转与补充汉化补丁
+        shell: python
+        env:
+          APP_VER: ${{ steps.ver.outputs.tag }}
+        run: |
+          import os
+          from pathlib import Path
+
+          app_ver = os.environ.get("APP_VER", "v1.0.0")
+          patch_js = f"""
+          (function() {{
+            try {{
+              if (!window.localStorage.getItem('hlm-lang')) {{
+                window.localStorage.setItem('hlm-lang', 'zh');
+              }}
+            }} catch (e) {{}}
+            const origOpen = window.open;
+            window.open = function(url) {{
+              if (url && String(url).includes('liquiditymapper.com')) return null;
+              return origOpen.apply(this, arguments);
+            }};
+            document.addEventListener('click', function(e) {{
+              const a = e.target && e.target.closest ? e.target.closest('a') : null;
+              if (a && a.href && a.href.includes('liquiditymapper.com')) {{
+                e.preventDefault();
+                e.stopPropagation();
+              }}
+            }}, true);
+            const dict = {{
+              'Order Book': '订单簿',
+              'Footprint': '足迹图',
+              'Heatmap': '热力图',
+              'Liquidity': '流动性',
+              'Settings': '设置',
+              'Exchange': '交易所',
+              'Symbol': '交易对',
+              'Timeframe': '时间周期',
+              'Volume': '成交量',
+              'Price': '价格',
+              'Buy': '买入',
+              'Sell': '卖出',
+              'Bid': '买盘',
+              'Ask': '卖盘',
+              'Depth': '深度',
+              'Cluster': '聚类',
+              'Imbalance': '失衡',
+              'Reset': '重置',
+              'Connect': '连接',
+              'Disconnect': '断开'
+            }};
+            const keys = Object.keys(dict).sort((a, b) => b.length - a.length);
+            function translateNode(node) {{
+              if (node.nodeType === 3) {{
+                let txt = node.nodeValue;
+                if (!txt || !txt.trim()) return;
+                for (const k of keys) {{
+                  if (txt.includes(k)) {{
+                    txt = txt.split(k).join(dict[k]);
+                  }}
+                }}
+                if (txt !== node.nodeValue) node.nodeValue = txt;
+              }} else if (node.nodeType === 1 && node.tagName !== 'SCRIPT' && node.tagName !== 'STYLE') {{
+                for (const child of node.childNodes) translateNode(child);
+              }}
+            }}
+            const observer = new MutationObserver(() => translateNode(document.body));
+            window.addEventListener('DOMContentLoaded', () => {{
+              translateNode(document.body);
+              observer.observe(document.body, {{ childList: true, subtree: true, characterData: true }});
+            }});
+          }})();
+          """
+          targets = list(Path('dist').rglob('index.html'))
+          if not targets:
+              raise FileNotFoundError('No index.html found under dist')
+          for index_path in targets:
+              html = index_path.read_text(encoding='utf-8')
+              html = html.replace('<head>', f'<head><script>{patch_js}</script>', 1)
+              index_path.write_text(html, encoding='utf-8')
+              print(f'Patched {index_path} for {app_ver}')
+
+      - name: 安装 Python 打包依赖
+        run: |
+          python -m pip install --upgrade pip
+          pip install pyinstaller pillow pywebview
+
+      - name: 生成高清图标、带自动更新的桌面启动器与 Inno Setup 脚本
+        shell: python
+        env:
+          APP_VER_NUM: ${{ steps.ver.outputs.version }}
+          APP_TAG: ${{ steps.ver.outputs.tag }}
+        run: |
+          import os
+          import textwrap
+          from PIL import Image, ImageDraw
+
+          ver_num = os.environ["APP_VER_NUM"]
+          app_tag = os.environ["APP_TAG"]
+
+          img = Image.new('RGBA', (256, 256), (15, 23, 42, 255))
+          draw = ImageDraw.Draw(img)
+          draw.rounded_rectangle([16, 16, 240, 240], radius=48, fill=(30, 58, 138, 255))
+          draw.rectangle([52, 148, 84, 200], fill=(56, 189, 248, 255))
+          draw.rectangle([100, 108, 132, 200], fill=(34, 211, 238, 255))
+          draw.rectangle([148, 72, 180, 200], fill=(16, 185, 129, 255))
+          draw.rectangle([196, 124, 216, 200], fill=(245, 158, 11, 255))
+          img.save('icon.ico', format='ICO', sizes=[(256, 256), (128, 128), (64, 64), (32, 32), (16, 16)])
+
+          launcher = f'''
+          import ctypes
+          import functools
+          import http.server
+          import json
+          import os
+          import socketserver
+          import subprocess
+          import sys
+          import tempfile
+          import threading
+          import urllib.request
+          import webview
+
+          APP_VERSION = "{app_tag}"
+          RELEASES_API = "https://api.github.com/repos/gouqizi2214730-source/liquiditymapperfast.github.io/releases/latest"
+          CREATE_NO_WINDOW = 0x08000000 if sys.platform == "win32" else 0
+
+          def parse_ver(v_str):
+              clean = str(v_str).strip().lstrip("vV").split("-")[0]
+              parts = []
+              for p in clean.split("."):
+                  try:
+                      parts.append(int(p))
+                  except ValueError:
+                      parts.append(0)
+              while len(parts) < 3:
+                  parts.append(0)
+              return tuple(parts[:3])
+
+          def enable_dpi_and_appid():
+              try:
+                  ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("LiquidityMapperFast.Desktop.App")
+              except Exception:
+                  pass
+              try:
+                  ctypes.windll.shcore.SetProcessDpiAwareness(2)
+              except Exception:
+                  try:
+                      ctypes.windll.user32.SetProcessDPIAware()
+                  except Exception:
+                      pass
+
+          def resource_path(rel):
+              base = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
+              candidate = os.path.join(base, rel)
+              if os.path.exists(candidate):
+                  return candidate
+              return os.path.join(os.path.abspath("."), rel)
+
+          class QuietHandler(http.server.SimpleHTTPRequestHandler):
+              extensions_map = {{
+                  **http.server.SimpleHTTPRequestHandler.extensions_map,
+                  ".wasm": "application/wasm",
+                  ".js": "application/javascript",
+                  ".mjs": "application/javascript",
+                  ".json": "application/json",
+                  ".webmanifest": "application/manifest+json",
+              }}
+              def log_message(self, format, *args):
+                  pass
+
+          def start_server(dist_dir):
+              handler = functools.partial(QuietHandler, directory=dist_dir)
+              httpd = socketserver.ThreadingTCPServer(("127.0.0.1", 0), handler)
+              httpd.daemon_threads = True
+              port = httpd.server_address[1]
+              t = threading.Thread(target=httpd.serve_forever, daemon=True)
+              t.start()
+              return httpd, port
+
+          def check_and_apply_updates():
+              try:
+                  req = urllib.request.Request(
+                      RELEASES_API,
+                      headers={{
+                          "User-Agent": "LiquidityMapperFast-Desktop-Updater",
+                          "Accept": "application/vnd.github+json",
+                      }},
+                  )
+                  with urllib.request.urlopen(req, timeout=10) as resp:
+                      data = json.loads(resp.read().decode("utf-8"))
+                  latest_tag = data.get("tag_name", "")
+                  if not latest_tag or parse_ver(latest_tag) <= parse_ver(APP_VERSION):
+                      return
+
+                  download_url = ""
+                  asset_name = "LiquidityMapperFast-Setup-win64.exe"
+                  for asset in data.get("assets", []):
+                      aname = asset.get("name", "")
+                      if aname.endswith(".exe"):
+                          download_url = asset.get("browser_download_url", "")
+                          asset_name = aname
+                          break
+                  if not download_url:
+                      return
+
+                  MB_YESNO = 0x04
+                  MB_ICONINFORMATION = 0x40
+                  MB_TOPMOST = 0x00040000
+                  IDYES = 6
+                  msg = f"检测到 LiquidityMapperFast 新版本 {{latest_tag}}（当前版本 {{APP_VERSION}}）。" + chr(10) + chr(10) + "是否立即后台下载并自动安装更新？"
+                  ans = ctypes.windll.user32.MessageBoxW(
+                      0, msg, "LiquidityMapperFast 自动更新", MB_YESNO | MB_ICONINFORMATION | MB_TOPMOST
+                  )
+                  if ans != IDYES:
+                      return
+
+                  tmp_dir = tempfile.gettempdir()
+                  installer_path = os.path.join(tmp_dir, f"LiquidityMapperFast-{{latest_tag}}-Setup.exe")
+                  dl_req = urllib.request.Request(
+                      download_url, headers={{"User-Agent": "LiquidityMapperFast-Desktop-Updater"}}
+                  )
+                  with urllib.request.urlopen(dl_req, timeout=180) as dl_resp, open(installer_path, "wb") as out_f:
+                      while True:
+                          chunk = dl_resp.read(65536)
+                          if not chunk:
+                              break
+                          out_f.write(chunk)
+
+                  subprocess.Popen(
+                      [
+                          installer_path,
+                          "/VERYSILENT",
+                          "/SUPPRESSMSGBOXES",
+                          "/NORESTART",
+                          "/CLOSEAPPLICATIONS",
+                      ],
+                      creationflags=CREATE_NO_WINDOW,
+                  )
+                  os._exit(0)
+              except Exception:
+                  pass
+
+          if __name__ == "__main__":
+              if "--mode" in sys.argv and "self-test" in sys.argv:
+                  dist_dir = resource_path("dist")
+                  index_file = os.path.join(dist_dir, "index.html")
+                  if not os.path.isfile(index_file):
+                      sys.exit(1)
+                  httpd, port = start_server(dist_dir)
+                  url = f"http://127.0.0.1:{{port}}/index.html"
+                  with urllib.request.urlopen(url, timeout=5) as r:
+                      html = r.read().decode("utf-8", errors="replace")
+                      if "hlm-lang" not in html:
+                          sys.exit(2)
+                  httpd.shutdown()
+                  sys.exit(0)
+
+              enable_dpi_and_appid()
+              dist_dir = resource_path("dist")
+              httpd, port = start_server(dist_dir)
+              threading.Thread(target=check_and_apply_updates, daemon=True).start()
+              local_url = f"http://127.0.0.1:{{port}}/index.html?lang=zh"
+              webview.create_window(
+                  f"LiquidityMapperFast 流动性地图中文桌面版 ({{APP_VERSION}})",
+                  local_url,
+                  width=1440,
+                  height=920,
+              )
+              webview.start()
+              httpd.shutdown()
+          '''
+          with open('lmap_desktop.py', 'w', encoding='utf-8') as f:
+              f.write(textwrap.dedent(launcher).lstrip())
+
+          iss = f'''
+          [Setup]
+          AppId={{{{8A9F5D2E-4C1B-4E7A-9F3D-2B6E8C1A5F09}}}}
+          AppName=LiquidityMapperFast 中文桌面版
+          AppVersion={ver_num}
+          AppPublisher=LiquidityMapperFast Chinese Desktop
+          DefaultDirName={{autopf}}\LiquidityMapperFast
+          DefaultGroupName=LiquidityMapperFast
+          OutputDir=Output
+          OutputBaseFilename=LiquidityMapperFast-Setup-win64
+          SetupIconFile=icon.ico
+          UninstallDisplayIcon={{app}}\LiquidityMapperFast.exe
+          Compression=lzma2
+          SolidCompression=yes
+          ArchitecturesInstallIn64BitMode=x64compatible
+          CloseApplications=force
+
+          [Languages]
+          Name: "default"; MessagesFile: "compiler:Default.isl"
+
+          [Files]
+          Source: "dist\LiquidityMapperFast\*"; DestDir: "{{app}}"; Flags: ignoreversion recursesubdirs createallsubdirs
+
+          [Icons]
+          Name: "{{group}}\LiquidityMapperFast 中文桌面版"; Filename: "{{app}}\LiquidityMapperFast.exe"
+          Name: "{{autodesktop}}\LiquidityMapperFast 中文桌面版"; Filename: "{{app}}\LiquidityMapperFast.exe"
+
+          [Run]
+          Filename: "{{app}}\LiquidityMapperFast.exe"; Description: "启动 LiquidityMapperFast 中文桌面版"; Flags: nowait postinstall skipifsilent
+          '''
+          with open('installer.iss', 'w', encoding='utf-8') as f:
+              f.write(textwrap.dedent(iss).lstrip())
+
+      - name: 使用 PyInstaller 打包 (--onedir --noconsole)
+        run: |
+          pyinstaller --onedir --noconsole --icon=icon.ico --name LiquidityMapperFast --add-data "dist;dist" --add-data "icon.ico;." lmap_desktop.py
+
+      - name: 运行 CI 同步自检 (--mode self-test)
+        shell: pwsh
+        run: |
+          $proc = Start-Process -FilePath ".\dist\LiquidityMapperFast\LiquidityMapperFast.exe" -ArgumentList "--mode self-test" -Wait -PassThru -NoNewWindow
+          if ($proc.ExitCode -ne 0) {
+            Write-Error "Self-test failed with exit code $($proc.ExitCode)"
+            exit 1
+          }
+          Write-Host "Self-test passed (ExitCode=0)"
+
+      - name: 编译 Inno Setup 安装包
+        shell: pwsh
+        run: |
+          $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) {
+            choco install innosetup -y
+          }
+          & $iscc installer.iss
+          $hash = (Get-FileHash "Output\LiquidityMapperFast-Setup-win64.exe" -Algorithm SHA256).Hash
+          $sizeMB = [math]::Round((Get-Item "Output\LiquidityMapperFast-Setup-win64.exe").Length / 1MB, 2)
+          "sha256=$hash" >> $env:GITHUB_OUTPUT
+          "size_mb=$sizeMB" >> $env:GITHUB_OUTPUT
+        id: pkg
+
+      - name: 发布最新 GitHub Release (${{ steps.ver.outputs.tag }})
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.ver.outputs.tag }}
+          name: "LiquidityMapperFast 流动性地图中文桌面版 ${{ steps.ver.outputs.tag }}"
+          make_latest: true
+          body: |
+            ### LiquidityMapperFast 流动性地图中文桌面版 ${{ steps.ver.outputs.tag }}
+
+            - **上游同步仓库**：`Karlheinzniebuhr/LiquidityMapperFast` (`master` 最新提交 `${{ needs.sync.outputs.upstream_sha || github.sha }}`)
+            - **安装包文件**：`LiquidityMapperFast-Setup-win64.exe` (${{ steps.pkg.outputs.size_mb }} MB)
+            - **SHA256 校验值**：`${{ steps.pkg.outputs.sha256 }}`
+
+            #### 更新内容
+            1. **每日自动同步上游**：已接入上游最新 `master` 分支全部功能（含原生 3600+ 词条完整简体中文语言包 `zh.json`、Hyperliquid 多空与聚合面板、最高/最低价标签、深度热力图与足迹图）。
+            2. **默认全中文界面**：启动即强制启用简体中文 (`?lang=zh` + `localStorage['hlm-lang']='zh'`)，并拦截外部域名跳转。
+            3. **内置自动检测与一键更新**：桌面端启动时自动检查 GitHub Releases 最新版本，发现新版本弹窗提示并在后台下载执行静默覆盖升级 (`/VERYSILENT`)。
+          files: Output/LiquidityMapperFast-Setup-win64.exe
